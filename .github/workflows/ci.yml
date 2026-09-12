@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  build-and-test:
+    name: Build + unit tests (warnings-as-errors)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libnuma-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+          -DLB_BUILD_TESTS=ON
+          -DLB_BUILD_BENCHMARKS=OFF
+          -DLB_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+  allocation-free-check:
+    name: Zero-allocation verification (LB_TRACK_ALLOCATIONS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libnuma-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DLB_BUILD_TESTS=ON
+          -DLB_BUILD_BENCHMARKS=OFF
+          -DLB_TRACK_ALLOCATIONS=ON
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run the OrderBook allocation-free test specifically
+        run: ./build/tests/lb_tests --gtest_filter="OrderBook.ProcessingIsAllocationFreeAfterWarmup"
+
+  thread-sanitizer:
+    name: ThreadSanitizer (SPSCRingBuffer concurrency stress test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libnuma-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build-tsan -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DLB_BUILD_TESTS=ON
+          -DLB_BUILD_BENCHMARKS=OFF
+          -DLB_ENABLE_TSAN=ON
+      - name: Build
+        run: cmake --build build-tsan -j"$(nproc)"
+      - name: Run tests under ThreadSanitizer
+        run: ctest --test-dir build-tsan --output-on-failure
+
+  address-sanitizer:
+    name: AddressSanitizer + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libnuma-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build-asan -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DLB_BUILD_TESTS=ON
+          -DLB_BUILD_BENCHMARKS=OFF
+          -DLB_ENABLE_ASAN=ON
+      - name: Build
+        run: cmake --build build-asan -j"$(nproc)"
+      - name: Run tests under ASan/UBSan
+        run: ctest --test-dir build-asan --output-on-failure
+
+  multiprocess-variant:
+    name: Build + smoke-test the fork()+shared-memory variant
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libnuma-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build-mp -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DLB_BUILD_TESTS=OFF
+          -DLB_BUILD_BENCHMARKS=OFF
+          -DLB_USE_MULTIPROCESS=ON
+      - name: Build
+        run: cmake --build build-mp -j"$(nproc)"
+      - name: Smoke test
+        run: ./build-mp/latencybook_demo --messages 5000 --multiprocess
