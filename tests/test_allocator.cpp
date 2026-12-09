@@ -70,17 +70,61 @@ TEST(FixedHashMap, SurvivesLinearProbingCollisionsAcrossManyKeys) {
     }
 }
 
-TEST(FixedHashMap, NonEmptyFractionTracksTombstonesInvisibleToSize) {
-    FixedHashMap<int> map(100); // rounds capacity up to a power of two
+TEST(FixedHashMap, NonEmptyFractionNeverExceedsOneAndEqualsLoadFactor) {
+    FixedHashMap<int> map(100);
     for (uint64_t i = 0; i < 250; ++i) {
         ASSERT_TRUE(map.insert(i, static_cast<int>(i)));
-        ASSERT_TRUE(map.erase(i));
+        if (i >= 50) {
+            ASSERT_TRUE(map.erase(i - 50));
+        }
     }
-    EXPECT_EQ(map.size(), 0u);                       // looks empty...
-    EXPECT_GT(map.non_empty_fraction(), 0.5);         // ...but is mostly tombstones
+    EXPECT_EQ(map.size(), 50u);
+    EXPECT_LE(map.non_empty_fraction(), 1.0);
+    EXPECT_DOUBLE_EQ(map.non_empty_fraction(), map.load_factor());
+}
 
-    map.compact();
-    EXPECT_DOUBLE_EQ(map.non_empty_fraction(), 0.0);  // compact() clears them
+// Regression: with tombstones, insert() of an existing key whose probe
+// chain passed an erased slot wrote a SECOND copy into that slot.
+TEST(FixedHashMap, UpdatingAKeyAfterAnEraseInItsChainDoesNotDuplicateIt) {
+    FixedHashMap<int> map(4);
+    const std::size_t mask = map.capacity() - 1;
+    auto home = [&](uint64_t k) {
+        k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+        return static_cast<std::size_t>(k) & mask;
+    };
+    const uint64_t a = 1;
+    uint64_t b = 2;
+    while (home(b) != home(a)) ++b;          // b collides with a
+    ASSERT_TRUE(map.insert(a, 1));
+    ASSERT_TRUE(map.insert(b, 2));
+    ASSERT_TRUE(map.erase(a));
+    ASSERT_TRUE(map.insert(b, 99));          // update, not a second copy
+    EXPECT_EQ(map.size(), 1u);
+    ASSERT_NE(map.find(b), nullptr);
+    EXPECT_EQ(*map.find(b), 99);
+    ASSERT_TRUE(map.erase(b));
+    EXPECT_EQ(map.find(b), nullptr);
+}
+
+// Regression: lookups stay correct and cheap after heavy churn, and every
+// surviving key is still reachable after many backward shifts.
+TEST(FixedHashMap, HeavyChurnKeepsAllLiveKeysReachable) {
+    FixedHashMap<uint64_t> map(256);
+    uint64_t next = 1, oldest = 1;
+    for (int i = 0; i < 200; ++i) {
+        ASSERT_TRUE(map.insert(next, next));
+        ++next;
+    }
+    for (int i = 0; i < 200000; ++i) {
+        ASSERT_TRUE(map.insert(next, next)); ++next;
+        ASSERT_TRUE(map.erase(oldest)); ++oldest;
+    }
+    EXPECT_EQ(map.size(), 200u);
+    for (uint64_t k = oldest; k < next; ++k) {
+        ASSERT_NE(map.find(k), nullptr) << k;
+        EXPECT_EQ(*map.find(k), k);
+    }
+    for (uint64_t k = 1; k < oldest; k += 997) EXPECT_EQ(map.find(k), nullptr);
 }
 
 TEST(FixedHashMap, CompactRebuildsWithoutLosingSurvivingEntries) {
@@ -94,4 +138,13 @@ TEST(FixedHashMap, CompactRebuildsWithoutLosingSurvivingEntries) {
     EXPECT_NE(map.find(6), nullptr);
     EXPECT_NE(map.find(7), nullptr);
     EXPECT_EQ(map.find(3), nullptr); // was erased before compaction
+}
+
+TEST(FixedHashMap, EraseFromACompletelyFullTableTerminates) {
+    FixedHashMap<int> map(4); // capacity 16
+    uint64_t k = 1;
+    while (map.insert(k, 1) && map.size() < map.capacity()) ++k;
+    ASSERT_EQ(map.size(), map.capacity());
+    for (uint64_t i = 1; i <= k; ++i) ASSERT_TRUE(map.erase(i));
+    EXPECT_EQ(map.size(), 0u);
 }

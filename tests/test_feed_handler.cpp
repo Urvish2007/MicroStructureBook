@@ -108,3 +108,65 @@ TEST(FeedHandler, BinaryFormatRejectsBadMagic) {
     EXPECT_TRUE(loaded.empty());
     std::remove(path.c_str());
 }
+
+// ---- Regression tests for the fixes ------------------------------------
+
+TEST(FeedHandler, MalformedLobsterRowsAreSkippedNotTurnedIntoZeros) {
+    const std::string path = "/tmp/lb_test_lobster_malformed.csv";
+    {
+        std::ofstream out(path, std::ios::trunc);
+        out << "34200.1,1,100,50,2500000,1\r\n";   // good (Windows line ending)
+        out << "34200.2,1,abc,50,2500000,1\n";     // order id not a number
+        out << "34200.3,1,101,5x,2500000,1\n";     // trailing garbage in size
+        out << "34200.4,1,102,50,2500000,0\n";     // direction must be +1/-1
+        out << "34200.5,1,103,50,,1\n";            // empty price
+        out << "34200.6,1,104,50,2500000,-1,9\n";  // too many fields
+        out << "34200.7,4,100,10,2500000,1\n";     // good
+    }
+    const auto r = FeedHandler::load_lobster_csv(path);
+    ASSERT_EQ(r.messages.size(), 2u);
+    EXPECT_EQ(r.malformed_lines, 5u);
+    EXPECT_EQ(r.messages[0].timestamp_ns, 34200100000000ull);
+    std::remove(path.c_str());
+}
+
+TEST(FeedHandler, SuggestedBookWindowCoversRealLobsterPrices) {
+    // Prices like real LOBSTER data ($500.00 == 5,000,000). The demo's old
+    // fixed window (1,000,000 +/- 50,000) rejected every one of these.
+    std::vector<OrderMessage> msgs;
+    for (int i = 0; i < 1000; ++i) {
+        OrderMessage m;
+        m.type = MessageType::Add;
+        m.price_ticks = 4'990'000 + i * 20;
+        msgs.push_back(m);
+    }
+    const auto w = FeedHandler::suggest_book_window(msgs);
+    ASSERT_TRUE(w.valid);
+    EXPECT_LE(static_cast<int64_t>(w.center_price_ticks - static_cast<int64_t>(w.levels_each_side)), 4'990'000);
+    EXPECT_GE(static_cast<int64_t>(w.center_price_ticks + static_cast<int64_t>(w.levels_each_side)), 5'009'980);
+}
+
+TEST(FeedHandler, BinaryFormatRejectsTruncatedOrInflatedFiles) {
+    const std::string path = "/tmp/lb_test_binary_truncated.lbbf";
+    std::vector<OrderMessage> msgs(10);
+    FeedHandler::write_binary(path, msgs);
+    // Corrupt the count field to claim 1e12 messages.
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(8);
+        const uint64_t huge = 1'000'000'000'000ull;
+        f.write(reinterpret_cast<const char*>(&huge), sizeof(huge));
+    }
+    EXPECT_TRUE(FeedHandler::load_binary(path).empty());
+    // Truncate the payload: header says 10, file holds 9.5 messages.
+    FeedHandler::write_binary(path, msgs);
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        bytes.resize(bytes.size() - 16);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    EXPECT_TRUE(FeedHandler::load_binary(path).empty());
+    std::remove(path.c_str());
+}

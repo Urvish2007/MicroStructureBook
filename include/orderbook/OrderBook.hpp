@@ -7,6 +7,9 @@
 #include "feed/Message.hpp"
 #include "orderbook/PoolAllocator.hpp"
 #include "orderbook/FixedHashMap.hpp"
+#include "orderbook/LevelBitmap.hpp"
+#include "os/HugePageArena.hpp"
+#include <memory>
 
 // OrderBook -- the core L2 (aggregated) / L3 (order-by-order) limit order
 // book, reconstructed from a stream of add/cancel/modify/trade messages.
@@ -23,11 +26,10 @@
 //     - O(1) amortized top-of-book *update* on cancel/trade: the best
 //       index only needs to be recomputed when the level that WAS best
 //       becomes fully empty, which is far rarer than order arrivals --
-//       and even then, the scan for the next occupied level is bounded
-//       by the (typically small) gap to the next resting level, not by
-//       the size of the whole book. Worst case (a book that empties out
-//       entirely) is O(number of levels in range), which is documented
-//       here rather than glossed over.
+//       and even then the next occupied level is found through a
+//       two-level occupancy bitmap (LevelBitmap) with clz/ctz, not by
+//       walking the ladder level by level. (The first version walked the
+//       ladder; a side with few levels made that O(50,000).)
 //   The tradeoff, made explicit rather than hidden: this requires a
 //   bounded price window decided at construction time (Config)  --
 //   unlike a std::map-based book, prices outside that window are
@@ -81,6 +83,11 @@ public:
         int64_t center_price_ticks = 0;         // the price the ladder is built around
         std::size_t num_levels_each_side = 50'000; // ladder half-width, in ticks
         std::size_t max_orders = 1'000'000;     // L3 order-pool / hash-map capacity
+        // FIX: back the order pool with a MAP_HUGETLB arena (falls back to
+        // 4 KB pages if none are reserved) and pre-fault it. Before, the
+        // HugePageArena existed only as a standalone demo and the book
+        // never used it.
+        bool use_huge_pages = false;
     };
 
     struct L2Level {
@@ -156,21 +163,35 @@ public:
     std::size_t snapshot_bids(L2Level* out, std::size_t depth) const noexcept;
     std::size_t snapshot_asks(L2Level* out, std::size_t depth) const noexcept;
 
+    // Total resting quantity at one price level (0 if empty or out of range).
+    uint64_t level_quantity(Side side, int64_t price_ticks) const noexcept {
+        const int64_t idx = index_for_price(price_ticks);
+        if (!index_in_range(idx)) return 0;
+        return level_at(side, idx).aggregate_qty;
+    }
+
+    // Counters for rejected messages, so a misconfigured price window or a
+    // bad feed is visible instead of silently producing an empty book.
+    struct RejectStats {
+        uint64_t price_out_of_range = 0;
+        uint64_t duplicate_order_id = 0;
+        uint64_t pool_exhausted = 0;
+        uint64_t invalid_quantity = 0;
+        uint64_t unknown_order_id = 0;   // cancel/modify/trade for an order not in the book
+    };
+    const RejectStats& reject_stats() const noexcept { return rejects_; }
+
     // --- Introspection / test & benchmark support ------------------------
     std::size_t order_count() const noexcept { return order_index_.size(); }
     std::size_t pool_in_use() const noexcept { return order_pool_.in_use(); }
     std::size_t pool_capacity() const noexcept { return order_pool_.capacity(); }
+    // True when the order pool lives in 2 MB huge pages.
+    bool pool_is_huge_page_backed() const noexcept { return pool_arena_ && pool_arena_->is_huge_page_backed(); }
     int64_t min_price_ticks() const noexcept { return min_price_ticks_; }
     int64_t max_price_ticks() const noexcept { return max_price_ticks_; }
 
-    // Maintenance hook: rebuilds the internal order_id -> Order* hash map,
-    // clearing accumulated tombstones (see FixedHashMap's own header
-    // comment for why it uses tombstones instead of backward-shift
-    // deletion). A long-running session with heavy add/cancel churn will
-    // gradually degrade lookup probe length as tombstones accumulate;
-    // calling this periodically during a quiet period (end of trading
-    // session, between backtest runs) restores it. NOT hot-path safe --
-    // it allocates a temporary buffer proportional to hash-map capacity.
+    // Kept for API compatibility: FixedHashMap now uses backward-shift
+    // deletion, so there are no tombstones to clear and this is a no-op.
     void compact_order_index() { order_index_.compact(); }
     double order_index_load_factor() const noexcept { return order_index_.load_factor(); }
     double order_index_non_empty_fraction() const noexcept { return order_index_.non_empty_fraction(); }
@@ -192,8 +213,8 @@ private:
         return idx >= 0 && idx < static_cast<int64_t>(num_levels_total_);
     }
 
-    void unlink_from_level(PriceLevel& level, Order* order) noexcept;
-    void append_to_level(PriceLevel& level, Order* order) noexcept;
+    void unlink_from_level(Side side, PriceLevel& level, Order* order) noexcept;
+    void append_to_level(Side side, PriceLevel& level, Order* order) noexcept;
     void update_best_on_add(Side side, int64_t idx) noexcept;
     void recompute_best_if_needed(Side side, int64_t emptied_idx) noexcept;
 
@@ -207,6 +228,11 @@ private:
     int64_t best_bid_index_ = -1; // -1 == no resting bids
     int64_t best_ask_index_ = -1; // -1 == no resting asks
 
+    LevelBitmap bid_bits_;
+    LevelBitmap ask_bits_;
+    RejectStats rejects_;
+
+    std::unique_ptr<os::HugePageArena> pool_arena_; // must be declared before order_pool_
     PoolAllocator<Order> order_pool_;
     FixedHashMap<Order*> order_index_;
 };

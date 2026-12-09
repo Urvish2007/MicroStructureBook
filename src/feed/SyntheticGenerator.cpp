@@ -23,22 +23,31 @@ SyntheticGenerator::EventKind SyntheticGenerator::draw_event_kind() {
     return EventKind::MarketOrder;
 }
 
-int64_t SyntheticGenerator::recompute_best_buy_price() const noexcept {
-    if (live_buy_ids_.empty()) return best_bid_ticks_; // keep stale anchor; overwritten on next Add
-    int64_t best = std::numeric_limits<int64_t>::min();
-    for (const uint64_t id : live_buy_ids_) {
-        best = std::max(best, live_orders_.at(id).price_ticks);
-    }
-    return best;
+void SyntheticGenerator::refresh_best() noexcept {
+    // Empty side: keep the last price as the anchor for new orders.
+    if (!bid_queues_.empty()) best_bid_ticks_ = bid_queues_.rbegin()->first;
+    if (!ask_queues_.empty()) best_ask_ticks_ = ask_queues_.begin()->first;
 }
 
-int64_t SyntheticGenerator::recompute_best_sell_price() const noexcept {
-    if (live_sell_ids_.empty()) return best_ask_ticks_;
-    int64_t best = std::numeric_limits<int64_t>::max();
-    for (const uint64_t id : live_sell_ids_) {
-        best = std::min(best, live_orders_.at(id).price_ticks);
+void SyntheticGenerator::remove_live(uint64_t id) noexcept {
+    const auto it = live_orders_.find(id);
+    if (it == live_orders_.end()) return;
+    const LiveOrder info = it->second;
+    std::vector<uint64_t>& ids = (info.side == Side::Buy) ? live_buy_ids_ : live_sell_ids_;
+    const uint64_t moved = ids.back();
+    ids[info.pos] = moved;
+    ids.pop_back();
+    if (moved != id) live_orders_.at(moved).pos = info.pos;
+
+    auto& queues = (info.side == Side::Buy) ? bid_queues_ : ask_queues_;
+    const auto q = queues.find(info.price_ticks);
+    if (q != queues.end()) {
+        auto& dq = q->second;
+        const auto pos = std::find(dq.begin(), dq.end(), id);
+        if (pos != dq.end()) dq.erase(pos);
+        if (dq.empty()) queues.erase(q);
     }
-    return best;
+    live_orders_.erase(it);
 }
 
 OrderMessage SyntheticGenerator::make_limit_add() {
@@ -49,6 +58,11 @@ OrderMessage SyntheticGenerator::make_limit_add() {
 
     int64_t price = is_buy ? static_cast<int64_t>(std::llround(mid - offset))
                             : static_cast<int64_t>(std::llround(mid + offset));
+    // FIX: a passive limit order must not lock/cross the book (this
+    // generator has no matching engine). Rounding near the mid could put
+    // a buy AT the best ask.
+    if (is_buy && !ask_queues_.empty()) price = std::min(price, ask_queues_.begin()->first - 1);
+    if (!is_buy && !bid_queues_.empty()) price = std::max(price, bid_queues_.rbegin()->first + 1);
     if (price < 1) price = 1; // guard against pathological negative prices at extreme offsets
 
     const uint32_t qty = std::max<uint32_t>(1, static_cast<uint32_t>(std::llround(quantity_dist_(rng_))));
@@ -60,14 +74,11 @@ OrderMessage SyntheticGenerator::make_limit_add() {
     msg.price_ticks = price;
     msg.quantity = qty;
 
-    live_orders_[id] = LiveOrder{price, qty, msg.side};
-    if (is_buy) {
-        live_buy_ids_.push_back(id);
-        if (price > best_bid_ticks_) best_bid_ticks_ = price;
-    } else {
-        live_sell_ids_.push_back(id);
-        if (price < best_ask_ticks_) best_ask_ticks_ = price;
-    }
+    std::vector<uint64_t>& ids = is_buy ? live_buy_ids_ : live_sell_ids_;
+    live_orders_[id] = LiveOrder{price, qty, msg.side, ids.size()};
+    ids.push_back(id);
+    (is_buy ? bid_queues_ : ask_queues_)[price].push_back(id);
+    refresh_best();
     return msg;
 }
 
@@ -77,16 +88,11 @@ bool SyntheticGenerator::make_cancel(OrderMessage& out) {
     if (!have_buys && !have_sells) return false;
 
     const bool pick_buy = have_buys && (!have_sells || unit_dist_(rng_) < 0.5);
-    std::vector<uint64_t>& ids = pick_buy ? live_buy_ids_ : live_sell_ids_;
+    const std::vector<uint64_t>& ids = pick_buy ? live_buy_ids_ : live_sell_ids_;
 
     std::uniform_int_distribution<std::size_t> idx_dist(0, ids.size() - 1);
-    const std::size_t idx = idx_dist(rng_);
-    const uint64_t id = ids[idx];
+    const uint64_t id = ids[idx_dist(rng_)];
     const LiveOrder info = live_orders_.at(id);
-
-    ids[idx] = ids.back();
-    ids.pop_back();
-    live_orders_.erase(id);
 
     out.order_id = id;
     out.type = MessageType::Cancel;
@@ -94,27 +100,20 @@ bool SyntheticGenerator::make_cancel(OrderMessage& out) {
     out.price_ticks = info.price_ticks;
     out.quantity = info.quantity;
 
-    if (pick_buy && info.price_ticks == best_bid_ticks_) {
-        best_bid_ticks_ = recompute_best_buy_price();
-    } else if (!pick_buy && info.price_ticks == best_ask_ticks_) {
-        best_ask_ticks_ = recompute_best_sell_price();
-    }
+    remove_live(id);
+    refresh_best();
     return true;
 }
 
 bool SyntheticGenerator::make_market_order(OrderMessage& out) {
-    // Simplification, documented in the class header: the aggressor
-    // hits a UNIFORMLY RANDOM resting order on the targeted side rather
-    // than strictly the best price -- sufficient to exercise the
-    // Add/Cancel/Trade pipeline end to end without a full matching
-    // engine inside the data generator itself.
-    const bool hit_asks = unit_dist_(rng_) < 0.5; // true: simulated buy market order hits resting asks
-    std::vector<uint64_t>& ids = hit_asks ? live_sell_ids_ : live_buy_ids_;
-    if (ids.empty()) return false;
+    // A buy market order hits the best ask; a sell market order hits the
+    // best bid. Within the level, the oldest order trades first (FIFO).
+    const bool hit_asks = unit_dist_(rng_) < 0.5;
+    auto& queues = hit_asks ? ask_queues_ : bid_queues_;
+    if (queues.empty()) return false;
 
-    std::uniform_int_distribution<std::size_t> idx_dist(0, ids.size() - 1);
-    const std::size_t idx = idx_dist(rng_);
-    const uint64_t id = ids[idx];
+    auto& level = hit_asks ? queues.begin()->second : queues.rbegin()->second;
+    const uint64_t id = level.front();
     LiveOrder& info = live_orders_.at(id);
 
     uint32_t exec_qty = std::max<uint32_t>(1, static_cast<uint32_t>(std::llround(quantity_dist_(rng_))));
@@ -122,19 +121,14 @@ bool SyntheticGenerator::make_market_order(OrderMessage& out) {
 
     out.order_id = id;
     out.type = MessageType::Trade;
-    out.side = info.side;
+    out.side = info.side;  // side of the RESTING order that was hit
     out.price_ticks = info.price_ticks;
     out.quantity = exec_qty;
 
     info.quantity -= exec_qty;
     if (info.quantity == 0) {
-        const int64_t price = info.price_ticks;
-        const Side side = info.side;
-        ids[idx] = ids.back();
-        ids.pop_back();
-        live_orders_.erase(id);
-        if (side == Side::Buy && price == best_bid_ticks_) best_bid_ticks_ = recompute_best_buy_price();
-        if (side == Side::Sell && price == best_ask_ticks_) best_ask_ticks_ = recompute_best_sell_price();
+        remove_live(id);
+        refresh_best();
     }
     return true;
 }

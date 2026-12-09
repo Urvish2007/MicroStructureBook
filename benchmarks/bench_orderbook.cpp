@@ -36,29 +36,17 @@ static void BM_OrderBook_AddCancelCycle(benchmark::State& state) {
     }
 
     uint64_t next_id = 2'000'000;
-    int since_compact = 0;
     for (auto _ : state) {
         const uint64_t id = next_id++;
         const int64_t price = 1'000'000 - 1 - static_cast<int64_t>(id % kDepth);
         benchmark::DoNotOptimize(book.add_order(id, Side::Buy, price, 10));
         benchmark::DoNotOptimize(book.cancel_order(id));
 
-        // Every new id is never reused, so cancel_order above leaves a
-        // tombstone in the order-id hash map each iteration (see
-        // FixedHashMap's header comment). Left unbounded across a
-        // benchmark run of many more iterations than the table's
-        // capacity, tombstones would eventually saturate the table and
-        // this benchmark would end up measuring FixedHashMap's
-        // documented worst case instead of steady-state operation.
-        // Real usage compacts periodically (e.g. between trading
-        // sessions); this benchmark does the same, outside the timed
-        // region, every 20,000 iterations.
-        if (++since_compact >= 20000) {
-            state.PauseTiming();
-            book.compact_order_index();
-            since_compact = 0;
-            state.ResumeTiming();
-        }
+        // No periodic compaction: FixedHashMap uses backward-shift
+        // deletion now, so erasing never leaves tombstones behind and the
+        // cost stays flat however many iterations run. (The first version
+        // had to call compact_order_index() every 20,000 iterations to
+        // hide tombstone build-up from this benchmark.)
     }
     state.SetItemsProcessed(state.iterations() * 2); // 1 add + 1 cancel per iteration
 }

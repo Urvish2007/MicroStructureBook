@@ -1,6 +1,10 @@
 #pragma once
 #include <cstdint>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#include <cpuid.h>
+#endif
 
 // TscClock -- nanosecond-resolution timestamping via the CPU's timestamp
 // counter (TSC), calibrated against wall-clock time.
@@ -39,7 +43,12 @@ public:
     static inline uint64_t read_raw() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
         unsigned int aux;
-        return __builtin_ia32_rdtscp(&aux);
+        const uint64_t t = __rdtscp(&aux);
+        // FIX: RDTSCP waits for EARLIER instructions, but LATER ones can
+        // start before it reads the counter; LFENCE stops that, so the
+        // measured interval cannot leak work out of (or into) the window.
+        _mm_lfence();
+        return t;
 #else
         // Non-x86 fallback (e.g. developing on Apple Silicon): correctness
         // over performance. steady_clock is not a TSC, so latency numbers
@@ -58,6 +67,19 @@ public:
     // Must be called once, near process startup, before to_nanoseconds() is
     // used for any cross-run-comparable reporting. Not on the hot path.
     static void calibrate(unsigned calibration_ms = 200);
+
+    // True if the CPU reports an invariant TSC (constant rate across
+    // P-/C-states, CPUID 0x80000007 EDX bit 8). Without it, cycle counts
+    // do not map to wall time reliably and latency numbers are suspect.
+    static bool has_invariant_tsc() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(0x80000007u, &eax, &ebx, &ecx, &edx)) return false;
+        return (edx & (1u << 8)) != 0;
+#else
+        return true; // steady_clock fallback is already wall time
+#endif
+    }
 
     static inline double cycles_per_ns() noexcept { return cycles_per_ns_; }
     static inline bool is_calibrated() noexcept { return calibrated_; }

@@ -22,14 +22,41 @@ All numbers below are **measured**, not estimated — reproduce them yourself wi
 | Cold first-touch of a 16MB arena | Regular 4KB pages: 4.74 ms | 2MB huge pages: **0.75 ms** | **6.3× faster** |
 | Pre-faulted access, same 16MB arena | Regular 4KB pages: 470 µs | 2MB huge pages: **39.8 µs** | **11.8× faster** |
 | Per-message wait latency | Blocking `read()` on a pipe: 232 ns | Busy-poll `SPSCRingBuffer`: **21 ns** | **~11× faster** |
-| Tick-to-trade latency, full pipeline (p50 / p99 / p99.9) | — | **312 ns / 23.6 µs / 42.0 µs** | — |
+| Tick-to-trade latency, full pipeline (p50 / p99 / p99.9) | 312 ns / 23.6 µs / 42.0 µs *(old method: clock started after the ring pop, so queueing was excluded)* | **783 ns / 34.8 µs / 221 µs** *(now includes ring wait; paced feed `--rate 200000`, shared 2-vCPU VM)* | see [Fixes](#-fixes-in-this-version) |
+| Strategy-side processing (book + signals + risk/OMS), p50 / p99 | risk+OMS stage alone p99 **22 µs**, max **3 ms** | processing p50 **375 ns**, p99 **1.9 µs**; risk+OMS p99 **1.5 µs** | O(working orders) instead of O(all orders ever) |
 | Cross-core queue throughput (padded vs. false-sharing-prone) ⚠️ | 514k msgs/s (unpadded) | 517k msgs/s (padded) | *needs ≥2 cores — see [caveat](#-a-note-on-this-machine)* |
 | Context-switch / scheduling wakeup, pinned+SCHED_FIFO vs. unpinned ⚠️ | p50 1.66 µs | p50 2.05 µs | *needs ≥2 cores — see [caveat](#-a-note-on-this-machine)* |
-| Unit tests / sanitizer runs | — | **40/40 passing**, ThreadSanitizer clean, ASan+UBSan clean | — |
+| Unit tests / sanitizer runs | 40 tests (none caught the bugs below) | **64/64 passing** (+1 allocation-tracking test), ThreadSanitizer clean, ASan+UBSan clean (also with `LB_TRACK_ALLOCATIONS`) | 24 new regression tests |
 
 #### 📌 A note on this machine
 
 Two rows above are marked ⚠️ because this sandbox has exactly **one logical CPU**. Cross-core false sharing and core-pinning/real-time-scheduling jitter are both effects that only exist *between* cores — on one core, "pinned" and "unpinned" threads still share the same core, so the code correctly detects this at runtime, prints a warning, and (for the demo binary) **refuses to enable `SCHED_FIFO` at all**, because a busy-polling real-time thread with nowhere else to run would starve every other thread on the box rather than speed anything up. Every other number in the table is single-core-representative and will hold up on any machine.
+
+---
+
+## 🛠 Fixes in this version
+
+A review of the first version found **13 defects** that the original 40 tests did not catch. Every fix below has a regression test that fails on the old code. Before/after numbers were measured on the same 2-vCPU VM (GCC 13.3, Release) with small diagnostic programs and the demo.
+
+| # | Defect | Before | After | Fix (where) |
+|---|---|---|---|---|
+| 1 | **LOBSTER path silently did nothing**: fixed book window `1,000,000 ± 50,000` vs. real prices around `5,000,000` | 182/182 adds rejected, book empty, backtest `n=0`, exit code 0 | 0 rejected, book populated | `FeedHandler::suggest_book_window()` sizes the window from the data; `OrderBook::reject_stats()` plus a warning (`main.cpp`) |
+| 2 | **`FixedHashMap` tombstones**: `insert()` reused tombstones, so Empty slots disappeared and every lookup *miss* (one per `add_order`) walked the whole table. This was the real cause of the "69,000 ns" seen during benchmarking | add+cancel **47 ns → 50,000 ns** after 3M cycles | **~22 ns**, flat after 3M cycles | Backward-shift deletion, no tombstones (`FixedHashMap.hpp`) |
+| 3 | `FixedHashMap::insert()` could store a **duplicate key**; `non_empty_fraction()` overcounted | key still found after erase; fraction = 45.8 (must be ≤ 1) | correct | same |
+| 4 | **Race in the strategy loop**: if `feed_done` flipped between two loads after a failed pop, the *previous* message was processed again (e.g. a trade applied twice) | possible double processing | only popped messages are processed | `main.cpp` loop |
+| 5 | **RiskEngine never saw fills**, and open orders did not count toward the limit | position stuck at 0; the limit could never trigger | fills and cancels are fed back; worst-case exposure is checked | `RiskEngine` (`on_cancel`, open exposure, fixed-size rate ring, no backwards-time underflow) |
+| 6 | **SimulatedExchange kept every order ever** and scanned all of them on every trade; it also ignored the trade side and trade-throughs | 100k orders: **395 µs** per trade | **~2 ns** (finished orders removed) | `SimulatedExchange` (side matching, trade-through fills, queue clamp when orders ahead cancel, `last_fills()`, order expiry) |
+| 7 | **Ladder walks**: the next best price and L2 snapshots scanned level by level; a side with fewer than 5 levels made `BookImbalance` scan ~50,000 levels | **127 µs** per call (thin book) | **52 ns** | `LevelBitmap` (two-level occupancy bitmap, clz/ctz); a hybrid snapshot walk keeps dense-book speed (21 ns) |
+| 8 | **Latency measured wrong**: the clock started after the pop (queue wait excluded); percentiles reported bucket *lower* edges; RDTSCP had no LFENCE | tick-to-trade understated | per-stage numbers including `queue wait`; conservative upper-edge percentiles; `--rate` pacing; invariant-TSC check | `main.cpp`, `LatencyRecorder.cpp`, `TscClock.hpp` |
+| 9 | **SyntheticGenerator broke price-time priority**: market orders hit a random resting order anywhere in the book | **95.9 %** of trades away from the touch | **0 %**; FIFO at the best price; no locked or crossed adds | `SyntheticGenerator` (per-price FIFO queues) |
+| 10 | **Huge pages never used by the book**; spin loops had no `pause` | demo-only 4 MB arena | order pool in a pre-faulted `MAP_HUGETLB` arena (graceful fallback); `cpu_relax()` in every spin loop | `OrderBook::Config::use_huge_pages`, `PoolAllocator` external memory, `CpuRelax.hpp` |
+| 11 | **Untrusted input**: `load_binary` trusted the file's count (huge `resize`; a truncated file gave zero-filled messages); LOBSTER parsing used `atoi`/`strtoll` (garbage became 0) | corrupt data accepted | strict `from_chars` parsing, size/count validation, `\r\n` support, malformed-line count | `FeedHandler.cpp` |
+| 12 | **SCHED_FIFO busy-poll vs. Linux RT throttling**: with the default `sched_rt_runtime_us=950000`, the kernel pauses a 100 %-busy FIFO thread for ~50 ms every second | queue-wait p99 **36.7 ms** | **34 µs** (FIFO only when throttling is off, or with `--force-fifo`); the main thread drops FIFO before `fork()`; child and parent run on different cores | `main.cpp` |
+| 13 | **`LB_TRACK_ALLOCATIONS` + ASan crashed every test** (nothrow/aligned `operator new` were not replaced, giving alloc-dealloc mismatches) | every test failed | all pass; the whole strategy loop now makes **0 allocations** (pre-sized RiskEngine, exchange and backtest) | `AllocationCounter.cpp` |
+
+Smaller fixes: `PoolAllocator` now placement-constructs objects (no UB from casting raw bytes); the multiprocess child flushes stdout before `_Exit()` and stops spinning if the parent dies; the 2.5 MB ring is heap-allocated instead of living on `main`'s stack; the feed waits until the strategy thread is ready.
+
+New demo flags: `--rate N` (pace the feed), `--price-divisor D` (LOBSTER), `--no-huge-pages`, `--force-fifo`.
 
 ---
 
@@ -88,7 +115,7 @@ Two rows above are marked ⚠️ because this sandbox has exactly **one logical 
       ┌─────────────────┐
      ╱                 ╱│
     ┌─────────────────┐ │
-    │  Risk + OMS      │╱    std::deque / std::unordered_map — deliberately
+    │  Risk + OMS      │╱    pre-sized ring + vectors (zero allocation in the loop)
     │                  │      OFF the zero-allocation hot path (see comments)
     └─────────────────┘
 ```
@@ -218,7 +245,7 @@ The microprice (`(P_bid·q_ask + P_ask·q_bid) / (q_bid+q_ask)`, leaning toward 
 
 *(Sample chart placeholder — run `python3 scripts/plot_backtest_results.py ofi_backtest.csv --title OrderFlowImbalance` after `./latencybook_demo` to generate a real one from your own run.)*
 
-**Honesty note on backtest numbers:** the bundled `SyntheticGenerator` is a memoryless zero-intelligence Poisson model (see its header for the full derivation and citation) — it has no real informational structure, so hit rates near 50% and IC near 0 on synthetic data are the *expected*, correct result, not a bug. Point `--lobster path/to/real_data.csv` at a real LOBSTER dataset for a backtest that means something economically.
+**Honesty note on backtest numbers:** the bundled `SyntheticGenerator` is a zero-intelligence Poisson model (see its header for the full derivation and citation) with no informed traders. Since the price-time-priority fix, market orders consume the best level first, so *mechanical* effects appear: a thin best level is more likely to be cleared, which moves the mid toward the heavier side. That is why BookImbalance now shows a positive IC (≈0.06, hit rate ≈67 %) on synthetic data; it reflects book mechanics, not tradeable alpha. (Before the fix, MicropriceMomentum showed IC −0.22, an artifact of trades hitting random price levels.) Point `--lobster path/to/real_data.csv` at a real LOBSTER dataset for a backtest that means something economically.
 
 ---
 
@@ -280,11 +307,11 @@ cmake -S . -B build -DLB_BUILD_TESTS=ON && cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-**40 tests across 13 suites**, all passing:
-- **OrderBook** (8 tests): add/cancel/modify/trade against known expected states, price-range/duplicate/pool-exhaustion rejection, mid/microprice, L2 snapshot ordering, plus the isolated `LB_TRACK_ALLOCATIONS`-guarded proof that steady-state processing is allocation-free
-- **PoolAllocator / FixedHashMap** (5 tests): capacity/exhaustion/freelist-reuse; collision survival across 1000 keys; tombstone accumulation being invisible to `size()` but caught by `non_empty_fraction()`, and cleared by `compact()`
+**64 tests** (65 with `LB_TRACK_ALLOCATIONS`), all passing:
+- **OrderBook / LevelBitmap** (15 tests): add/cancel/modify/trade against known expected states, rejection counters, mid/microprice, L2 snapshot ordering, the `LB_TRACK_ALLOCATIONS`-guarded allocation-free proof, bitmap vs. naive scan on 50k random operations, best price vs. a `std::map` reference book across large gaps, thin-book snapshot speed, add/cancel cost not growing with churn, huge-page-backed pool
+- **PoolAllocator / FixedHashMap** (8 tests): capacity/exhaustion/freelist-reuse; collision survival; erase from a completely full table; no duplicate key after an erase in the probe chain; `non_empty_fraction() <= 1`; 200k-cycle churn keeps every live key reachable
 - **SPSCRingBuffer / MutexQueue** (4 tests): single-threaded FIFO+capacity correctness, and a **real two-thread concurrent producer/consumer stress test** (200,000 items) run under ThreadSanitizer in CI
-- **Alpha signals** (4 tests), **BacktestHarness** (3 tests), **FeedHandler** (4 tests: LOBSTER field mapping, missing-file handling, binary round-trip, bad-magic rejection), **SyntheticGenerator** (5 tests: determinism, timestamp monotonicity, message-type scope), **RiskEngine / SimulatedExchange** (7 tests: position/rate limits, queue-position-aware partial fills)
+- **Alpha signals** (4 tests), **BacktestHarness** (3 tests), **FeedHandler** (7 tests: LOBSTER field mapping, malformed rows, book-window sizing, missing file, binary round-trip, bad magic, truncated/inflated files), **SyntheticGenerator** (6 tests: determinism, timestamp monotonicity, message-type scope, every trade at the best price and the oldest order there, never locked/crossed), **RiskEngine / SimulatedExchange** (15 tests: limits incl. open exposure, cancel/fill accounting, out-of-order timestamps, queue-position fills, side matching, trade-through, queue clamp, working-set size, expiry), **LatencyHistogram / TscClock** (3 tests)
 
 CI (`.github/workflows/ci.yml`) runs the full suite under plain Release, under `LB_TRACK_ALLOCATIONS`, under **ThreadSanitizer**, and under **AddressSanitizer+UBSan**, plus a smoke test of the multiprocess variant — all on every push.
 
@@ -297,13 +324,13 @@ CI (`.github/workflows/ci.yml`) runs the full suite under plain Release, under `
 | 1 | `std::map`-based order book (considered) | Direct-indexed price ladder (`price_ticks - min_price_ticks_` as array index) | O(1) top-of-book *reads*; O(1) amortized updates (documented O(range) worst case only when a side empties completely) |
 | 2 | `malloc`/`new` for every order node | `PoolAllocator<Order>` — one arena allocation at construction, intrusive freelist thereafter | **9.81 ns → 1.76 ns** (5.6×) per alloc+free |
 | 3 | `std::unordered_map<order_id, Order*>` | Custom `FixedHashMap` — one fixed-capacity vector, open addressing, no per-insert heap node | Removed the last hidden allocation source in `add_order`/`cancel_order` |
-| 4 | *(bug found during benchmarking)* naive add+cancel-every-iteration benchmark measured **69,000 ns/cycle** | Root-caused to `FixedHashMap`'s documented tombstone accumulation: an ever-emptying book kept hitting `OrderBook`'s own documented O(range) worst-case rescan. Fixed the *benchmark* to reflect realistic steady-state load (a permanently-populated book), and added `compact_order_index()` + `non_empty_fraction()` so this is diagnosable instead of mysterious | **69,000 ns → 21.5 ns** per add+cancel cycle once measuring the representative case |
+| 4 | *(bug found during benchmarking)* naive add+cancel-every-iteration benchmark measured **69,000 ns/cycle** | The first "fix" only changed the benchmark. The real cause was `FixedHashMap` tombstones (every lookup miss became a full-table scan) plus the O(range) ladder rescan; both are now fixed properly with backward-shift deletion and `LevelBitmap` (see [Fixes](#-fixes-in-this-version) #2, #7) | **~22 ns** per add+cancel, flat even after 3M churn cycles |
 | 5 | `std::mutex` + `std::condition_variable` queue between feed and strategy threads | Lock-free `SPSCRingBuffer` (single-producer/single-consumer, power-of-two capacity) | **38.4 ns → 1.05 ns** (36.6×) uncontended push+pop |
 | 6 | Adjacent `head_`/`tail_` atomics sharing a cache line | `alignas(64)` padding (kept `UnpaddedSPSCRingBuffer` as a permanent before/after twin) | Isolates the false-sharing cost as a standing, re-runnable comparison (needs ≥2 cores to show separation on top of the mutex-vs-lockfree win above) |
 | 7 | Regular 4KB pages for a large order-book arena | `MAP_HUGETLB` 2MB huge pages, with automatic runtime fallback if unavailable | **6.3×** faster cold first-touch, **11.8×** faster once pre-faulted (pure TLB-miss reduction) |
 | 8 | Blocking `read()` for message ingestion | Busy-poll `SPSCRingBuffer::try_pop()` | **232 ns → 21 ns** (~11×) per-message wait, at the cost of a fully spinning core |
 | 9 | "We don't allocate on the hot path" as an unverified comment | Global `operator new`/`delete` override (`LB_TRACK_ALLOCATIONS`) + a GoogleTest assertion scoped tightly around the steady-state loop | **0 allocations**, machine-verified, not asserted by hand-waving |
-| 10 | Default (`SCHED_OTHER`) scheduling and no core affinity for the strategy thread | `sched_setaffinity` pinning + `SCHED_FIFO` wrappers, with a runtime guard that **disables both on a single-core host** (a busy-polling real-time thread there would starve everything else rather than help) | Implemented and correctness-tested; the *jitter-reduction* benefit needs ≥2 cores to observe (see Key Results caveat) |
+| 10 | Default (`SCHED_OTHER`) scheduling and no core affinity for the strategy thread | `sched_setaffinity` pinning + `SCHED_FIFO`, with runtime guards: disabled on a single-core host, and (since the fixes) only enabled when Linux RT throttling is off, because a 100 %-busy FIFO thread is otherwise paused ~50 ms every second | Pinning on by default; FIFO via `echo -1 > /proc/sys/kernel/sched_rt_runtime_us` on an isolated core, or `--force-fifo` |
 
 ---
 
@@ -314,7 +341,6 @@ CI (`.github/workflows/ci.yml`) runs the full suite under plain Release, under `
 - **Exchange connectivity (FIX / ITCH):** `FeedHandler` currently parses offline LOBSTER files and a custom binary format; a real deployment needs a live ITCH or FIX session decoder feeding the same `OrderMessage` struct.
 - **NUMA-aware multi-socket scaling:** `NumaInfo` detects topology and degrades gracefully today; a multi-socket machine would let this project actually implement NUMA-local allocation (`numa_alloc_onnode`) for the order book arena and measure the cross-node access penalty directly, not just report node count.
 - **Formal `fork()` vs `pthread_create()` cost comparison:** the multiprocess variant is functionally verified but doesn't yet have a dedicated benchmark quantifying process-creation and cross-process wakeup cost against the thread-based pipeline's numbers.
-- **Backward-shift deletion for `FixedHashMap`:** would remove the tombstone-accumulation tradeoff entirely (see `compact()`'s header comment) at the cost of more intricate deletion logic.
 - **Price-changing `modify`:** currently modeled as cancel+add at the feed-handler level, matching every venue's actual wire semantics; a unified in-place price-and-quantity modify could shave one hash-map round-trip.
 
 ---

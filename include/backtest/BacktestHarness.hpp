@@ -47,6 +47,10 @@ public:
 
     void record(uint64_t timestamp_ns, double signal_value, double reference_price);
 
+    // Pre-size the sample buffer so record() does not reallocate inside a
+    // latency-measured loop (vector growth showed up as tail spikes).
+    void reserve(std::size_t samples) { samples_.reserve(samples); }
+
     EvaluationResult evaluate(const std::string& signal_name) const;
 
     // Writes timestamp,signal_value,reference_price,forward_return for

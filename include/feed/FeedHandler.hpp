@@ -34,7 +34,17 @@ namespace lb::feed {
 
 struct LobsterLoadResult {
     std::vector<OrderMessage> messages;
-    std::size_t skipped_lines = 0; // malformed rows or trading-halt indicators (type 7)
+    std::size_t skipped_lines = 0;   // malformed rows + trading-halt indicators (type 7)
+    std::size_t malformed_lines = 0; // subset of skipped_lines that failed strict parsing
+};
+
+// Price window an OrderBook needs to hold a message stream: centre and
+// half-width, from the 0.5th..99.5th percentile of Add prices (so a few
+// absurd outlier prices cannot blow up the ladder size) plus a margin.
+struct BookWindow {
+    bool valid = false;
+    int64_t center_price_ticks = 0;
+    std::size_t levels_each_side = 0;
 };
 
 class FeedHandler {
@@ -46,7 +56,16 @@ public:
     static LobsterLoadResult load_lobster_csv(const std::string& path,
                                                int64_t tick_size_price_divisor = 1);
 
+    // FIX: the demo used a fixed 1,000,000 +/- 50,000 window, so real
+    // LOBSTER prices (~5,000,000 for $500 stocks) were ALL rejected as
+    // PriceOutOfRange and the book stayed empty. Use this to size the book.
+    static BookWindow suggest_book_window(const std::vector<OrderMessage>& messages,
+                                          std::size_t margin_levels = 1'000,
+                                          std::size_t max_levels_each_side = 1'000'000);
+
     static void write_binary(const std::string& path, const std::vector<OrderMessage>& messages);
+    // Validates header, version and that the file size matches the stored
+    // message count exactly; returns an empty vector on any mismatch.
     static std::vector<OrderMessage> load_binary(const std::string& path);
 };
 

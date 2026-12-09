@@ -7,6 +7,7 @@ add_executable(lb_tests
     test_feed_handler.cpp
     test_synthetic_generator.cpp
     test_oms.cpp
+    test_latency.cpp
 )
 target_link_libraries(lb_tests PRIVATE latencybook_core gtest_main lb_warnings lb_sanitizers lb_config)
 target_include_directories(lb_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
