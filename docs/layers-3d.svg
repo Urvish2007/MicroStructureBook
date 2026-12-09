@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1030 560" width="1030" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title>LatencyBook layers (3D)</title>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4a4a4a"/></marker></defs>
+<rect x="0.5" y="0.5" width="1029" height="559" rx="14" fill="#FFFFFF" stroke="#E3E3E3"/>
+<text x="30.0" y="42.0" text-anchor="start" font-size="22" font-weight="700" fill="#111">What each layer uses from the operating system</text>
+<text x="30.0" y="66.0" text-anchor="start" font-size="13" font-weight="400" fill="#444">Every layer is built on the one below it. The bottom layer is plain Linux; everything above is this project.</text>
+<polygon points="420.0,218.4 469.1,184.0 469.1,150.0 420.0,184.4" fill="#EFAEAE" stroke="#A32D2D" stroke-width="1.3"/>
+<polygon points="60.0,184.4 420.0,184.4 469.1,150.0 109.1,150.0" fill="#F6CFCF" stroke="#A32D2D" stroke-width="1.3"/>
+<polygon points="60.0,218.4 420.0,218.4 420.0,184.4 60.0,184.4" fill="#FDEFEF" stroke="#A32D2D" stroke-width="1.3"/>
+<text x="240.0" y="206.4" text-anchor="middle" font-size="15" font-weight="700" fill="#A32D2D">Trading + research</text>
+<line x1="450.6" y1="201.4" x2="499.1" y2="201.4" stroke="#A32D2D" stroke-width="1.4" stroke-dasharray="3 3"/>
+<text x="509.1" y="206.4" text-anchor="start" font-size="12.5" font-weight="400" fill="#333">risk limits · queue-aware fills · backtest · latency histogram</text>
+<polygon points="420.0,296.4 469.1,262.0 469.1,228.0 420.0,262.4" fill="#ECC88A" stroke="#854F0B" stroke-width="1.3"/>
+<polygon points="60.0,262.4 420.0,262.4 469.1,228.0 109.1,228.0" fill="#F3DDB4" stroke="#854F0B" stroke-width="1.3"/>
+<polygon points="60.0,296.4 420.0,296.4 420.0,262.4 60.0,262.4" fill="#FBF1DF" stroke="#854F0B" stroke-width="1.3"/>
+<text x="240.0" y="284.4" text-anchor="middle" font-size="15" font-weight="700" fill="#854F0B">Market logic</text>
+<line x1="450.6" y1="279.4" x2="499.1" y2="279.4" stroke="#854F0B" stroke-width="1.4" stroke-dasharray="3 3"/>
+<text x="509.1" y="284.4" text-anchor="start" font-size="12.5" font-weight="400" fill="#333">order book · order-flow imbalance · book imbalance · microprice</text>
+<polygon points="420.0,374.4 469.1,340.0 469.1,306.0 420.0,340.4" fill="#93D8BE" stroke="#0F6E56" stroke-width="1.3"/>
+<polygon points="60.0,340.4 420.0,340.4 469.1,306.0 109.1,306.0" fill="#BFEAD9" stroke="#0F6E56" stroke-width="1.3"/>
+<polygon points="60.0,374.4 420.0,374.4 420.0,340.4 60.0,340.4" fill="#E5F6EF" stroke="#0F6E56" stroke-width="1.3"/>
+<text x="240.0" y="362.4" text-anchor="middle" font-size="15" font-weight="700" fill="#0F6E56">Memory</text>
+<line x1="450.6" y1="357.4" x2="499.1" y2="357.4" stroke="#0F6E56" stroke-width="1.4" stroke-dasharray="3 3"/>
+<text x="509.1" y="362.4" text-anchor="start" font-size="12.5" font-weight="400" fill="#333">pool allocator · fixed hash map · price-level bitmap · huge pages</text>
+<polygon points="420.0,452.4 469.1,418.0 469.1,384.0 420.0,418.4" fill="#BDB7F6" stroke="#534AB7" stroke-width="1.3"/>
+<polygon points="60.0,418.4 420.0,418.4 469.1,384.0 109.1,384.0" fill="#DCD9FB" stroke="#534AB7" stroke-width="1.3"/>
+<polygon points="60.0,452.4 420.0,452.4 420.0,418.4 60.0,418.4" fill="#F1F0FE" stroke="#534AB7" stroke-width="1.3"/>
+<text x="240.0" y="440.4" text-anchor="middle" font-size="15" font-weight="700" fill="#534AB7">Concurrency</text>
+<line x1="450.6" y1="435.4" x2="499.1" y2="435.4" stroke="#534AB7" stroke-width="1.4" stroke-dasharray="3 3"/>
+<text x="509.1" y="440.4" text-anchor="start" font-size="12.5" font-weight="400" fill="#333">lock-free SPSC ring · cache-line padding · PAUSE spin hint</text>
+<polygon points="420.0,530.4 469.1,496.0 469.1,462.0 420.0,496.4" fill="#CFCABB" stroke="#5F5E5A" stroke-width="1.3"/>
+<polygon points="60.0,496.4 420.0,496.4 469.1,462.0 109.1,462.0" fill="#E2DFD5" stroke="#5F5E5A" stroke-width="1.3"/>
+<polygon points="60.0,530.4 420.0,530.4 420.0,496.4 60.0,496.4" fill="#F4F2EC" stroke="#5F5E5A" stroke-width="1.3"/>
+<text x="240.0" y="518.4" text-anchor="middle" font-size="15" font-weight="700" fill="#5F5E5A">Linux kernel + CPU</text>
+<line x1="450.6" y1="513.4" x2="499.1" y2="513.4" stroke="#5F5E5A" stroke-width="1.4" stroke-dasharray="3 3"/>
+<text x="509.1" y="518.4" text-anchor="start" font-size="12.5" font-weight="400" fill="#333">core pinning · SCHED_FIFO · mmap / huge pages · shared memory · RDTSCP clock</text>
+</svg>
