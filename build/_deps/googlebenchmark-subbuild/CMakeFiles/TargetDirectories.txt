@@ -1,3 +1,0 @@
-/home/urvish2007/MicroStructureBook/build/_deps/googlebenchmark-subbuild/CMakeFiles/googlebenchmark-populate.dir
-/home/urvish2007/MicroStructureBook/build/_deps/googlebenchmark-subbuild/CMakeFiles/edit_cache.dir
-/home/urvish2007/MicroStructureBook/build/_deps/googlebenchmark-subbuild/CMakeFiles/rebuild_cache.dir
