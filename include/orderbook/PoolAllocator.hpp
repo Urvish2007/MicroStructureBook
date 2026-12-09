@@ -17,12 +17,16 @@ namespace lb::orderbook {
 template <typename T>
 class PoolAllocator {
 public:
-    explicit PoolAllocator(std::size_t block_count)
-        : block_count_(block_count), free_count_(block_count) {
+    // external_memory: optional caller-owned buffer of at least
+    // bytes_needed(block_count) bytes, aligned to alignof(T) -- e.g. a
+    // HugePageArena. If null, the pool allocates (and frees) its own.
+    explicit PoolAllocator(std::size_t block_count, void* external_memory = nullptr)
+        : block_count_(block_count), free_count_(block_count), owns_arena_(external_memory == nullptr) {
         static_assert(sizeof(T) >= sizeof(void*),
                       "T must be at least pointer-sized to host the intrusive freelist link");
-        arena_ = static_cast<std::byte*>(
-            ::operator new(sizeof(T) * block_count, std::align_val_t{alignof(T)}));
+        arena_ = owns_arena_ ? static_cast<std::byte*>(
+                                   ::operator new(sizeof(T) * block_count, std::align_val_t{alignof(T)}))
+                             : static_cast<std::byte*>(external_memory);
         free_list_ = nullptr;
         for (std::size_t i = 0; i < block_count; ++i) {
             void* block = arena_ + i * sizeof(T);
@@ -32,8 +36,10 @@ public:
     }
 
     ~PoolAllocator() {
-        ::operator delete(arena_, std::align_val_t{alignof(T)});
+        if (owns_arena_) ::operator delete(arena_, std::align_val_t{alignof(T)});
     }
+
+    static constexpr std::size_t bytes_needed(std::size_t block_count) noexcept { return sizeof(T) * block_count; }
 
     PoolAllocator(const PoolAllocator&) = delete;
     PoolAllocator& operator=(const PoolAllocator&) = delete;
@@ -50,12 +56,15 @@ public:
         void* block = free_list_;
         free_list_ = *reinterpret_cast<void**>(block);
         --free_count_;
-        return reinterpret_cast<T*>(block);
+        // Placement-new starts the object's lifetime (the old code just
+        // reinterpret_cast raw bytes, which is UB for non-trivial T).
+        return ::new (block) T();
     }
 
     void deallocate(T* ptr) noexcept {
         if (!ptr) return;
-        *reinterpret_cast<void**>(ptr) = free_list_;
+        ptr->~T();
+        *reinterpret_cast<void**>(static_cast<void*>(ptr)) = free_list_;
         free_list_ = ptr;
         ++free_count_;
     }
@@ -74,6 +83,7 @@ private:
     void* free_list_;
     std::size_t block_count_;
     std::size_t free_count_;
+    bool owns_arena_;
 };
 
 } // namespace lb::orderbook

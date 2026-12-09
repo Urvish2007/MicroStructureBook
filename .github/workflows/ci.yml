@@ -32,6 +32,13 @@ jobs:
 
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
+      - name: Smoke test -- real-data (LOBSTER) path must actually fill the book
+        # Regression guard: the demo used to reject every LOBSTER add as
+        # PriceOutOfRange and still exit 0.
+        run: |
+          ./build/latencybook_demo --lobster data/sample_ticks.csv | tee lobster.txt
+          grep -q "price_out_of_range=0 " lobster.txt
+          ! grep -q "OrderBook: 0 resting orders" lobster.txt
 
   allocation-free-check:
     name: Zero-allocation verification (LB_TRACK_ALLOCATIONS)
@@ -51,6 +58,12 @@ jobs:
         run: cmake --build build -j"$(nproc)"
       - name: Run the OrderBook allocation-free test specifically
         run: ./build/tests/lb_tests --gtest_filter="OrderBook.ProcessingIsAllocationFreeAfterWarmup"
+      - name: Run the full suite with the allocation counter installed
+        run: ctest --test-dir build --output-on-failure
+      - name: Whole strategy loop must be allocation-free
+        run: |
+          ./build/latencybook_demo --messages 50000 | tee demo.txt
+          grep -q "BacktestHarness bookkeeping): 0" demo.txt
 
   thread-sanitizer:
     name: ThreadSanitizer (SPSCRingBuffer concurrency stress test)
@@ -85,6 +98,7 @@ jobs:
           -DLB_BUILD_TESTS=ON
           -DLB_BUILD_BENCHMARKS=OFF
           -DLB_ENABLE_ASAN=ON
+          -DLB_TRACK_ALLOCATIONS=ON
       - name: Build
         run: cmake --build build-asan -j"$(nproc)"
       - name: Run tests under ASan/UBSan
@@ -107,4 +121,6 @@ jobs:
       - name: Build
         run: cmake --build build-mp -j"$(nproc)"
       - name: Smoke test
-        run: ./build-mp/latencybook_demo --messages 5000 --multiprocess
+        run: |
+          ./build-mp/latencybook_demo --messages 5000 --multiprocess | tee mp.txt
+          grep -q "\[child\]  processed 5000" mp.txt

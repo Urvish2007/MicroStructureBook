@@ -44,7 +44,13 @@ double LatencyHistogram::percentile(double pct) const noexcept {
     for (std::size_t i = 0; i < static_cast<std::size_t>(kNumBuckets); ++i) {
         running += buckets_[i].load(std::memory_order_relaxed);
         if (running >= std::max<uint64_t>(target, 1)) {
-            return static_cast<double>(bucket_lower_bound_ns(i));
+            // FIX: report the bucket's UPPER edge (capped at the true max).
+            // The lower edge under-reported every percentile by up to one
+            // bucket width (~3%); latency budgets need the conservative side.
+            const uint64_t upper = (i + 1 < static_cast<std::size_t>(kNumBuckets))
+                                       ? bucket_lower_bound_ns(i + 1) - 1
+                                       : max_ns();
+            return static_cast<double>(std::min(upper, max_ns()));
         }
     }
     return static_cast<double>(max_ns());

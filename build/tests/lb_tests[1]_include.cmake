@@ -1,0 +1,5 @@
+if(EXISTS "/home/urvish2007/MicroStructureBook/build/tests/lb_tests[1]_tests.cmake")
+  include("/home/urvish2007/MicroStructureBook/build/tests/lb_tests[1]_tests.cmake")
+else()
+  add_test(lb_tests_NOT_BUILT lb_tests_NOT_BUILT)
+endif()

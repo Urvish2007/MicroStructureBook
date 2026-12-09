@@ -162,3 +162,147 @@ TEST(OrderBook, ProcessingIsAllocationFreeAfterWarmup) {
     EXPECT_EQ(guard.allocations_since_start(), 0u);
 }
 #endif
+
+// ---- Regression tests for the fixes ------------------------------------
+#include <chrono>
+#include <random>
+#include <map>
+#include "orderbook/LevelBitmap.hpp"
+
+TEST(LevelBitmap, MatchesANaiveScanOnRandomOperations) {
+    constexpr std::size_t N = 10'001;
+    lb::orderbook::LevelBitmap bits(N);
+    std::vector<bool> ref(N, false);
+    std::mt19937_64 rng(7);
+    for (int step = 0; step < 50'000; ++step) {
+        const std::size_t i = rng() % N;
+        if (rng() % 2) { bits.set(i); ref[i] = true; } else { bits.clear(i); ref[i] = false; }
+        const int64_t q = static_cast<int64_t>(rng() % N);
+        int64_t below = -1, above = -1;
+        for (int64_t k = q; k >= 0; --k) if (ref[static_cast<std::size_t>(k)]) { below = k; break; }
+        for (int64_t k = q; k < static_cast<int64_t>(N); ++k) if (ref[static_cast<std::size_t>(k)]) { above = k; break; }
+        ASSERT_EQ(bits.highest_at_or_below(q), below) << "step " << step;
+        ASSERT_EQ(bits.lowest_at_or_above(q), above) << "step " << step;
+        if (step % 97 == 0) {
+            std::vector<int64_t> got, want;
+            bits.visit_descending(q, 7, [&](int64_t k) { got.push_back(k); });
+            for (int64_t k = q; k >= 0 && want.size() < 7; --k) if (ref[static_cast<std::size_t>(k)]) want.push_back(k);
+            ASSERT_EQ(got, want) << "descending, step " << step;
+            got.clear(); want.clear();
+            bits.visit_ascending(q, 7, [&](int64_t k) { got.push_back(k); });
+            for (int64_t k = q; k < static_cast<int64_t>(N) && want.size() < 7; ++k) if (ref[static_cast<std::size_t>(k)]) want.push_back(k);
+            ASSERT_EQ(got, want) << "ascending, step " << step;
+        }
+    }
+}
+
+TEST(OrderBook, SnapshotOnAThinBookIsFastAndCorrect) {
+    OrderBook::Config cfg;
+    cfg.center_price_ticks = 1'000'000;
+    cfg.num_levels_each_side = 50'000;
+    cfg.max_orders = 1000;
+    OrderBook book(cfg);
+    ASSERT_EQ(book.add_order(1, Side::Buy, 999'999, 10), AddResult::Ok);
+    ASSERT_EQ(book.add_order(2, Side::Buy, 960'000, 7), AddResult::Ok);
+    ASSERT_EQ(book.add_order(3, Side::Sell, 1'000'001, 5), AddResult::Ok);
+
+    OrderBook::L2Level lv[5];
+    const auto t0 = std::chrono::steady_clock::now();
+    std::size_t n = 0;
+    for (int i = 0; i < 1000; ++i) n = book.snapshot_bids(lv, 5);
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 1000;
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(lv[0].price_ticks, 999'999);
+    EXPECT_EQ(lv[1].price_ticks, 960'000);
+    EXPECT_EQ(book.snapshot_asks(lv, 5), 1u);
+    // The old ladder walk took ~127,000 ns here; generous bound for slow CI/sanitizers.
+    EXPECT_LT(ns, 20'000.0);
+}
+
+TEST(OrderBook, BestPriceRecomputationAcrossLargeGapsMatchesAReferenceBook) {
+    OrderBook::Config cfg;
+    cfg.center_price_ticks = 100'000;
+    cfg.num_levels_each_side = 50'000;
+    cfg.max_orders = 5000;
+    OrderBook book(cfg);
+    std::map<int64_t, int> bids, asks; // price -> live order count
+    std::map<uint64_t, std::pair<Side, int64_t>> live;
+    std::mt19937_64 rng(11);
+    uint64_t next_id = 1;
+    for (int step = 0; step < 20'000; ++step) {
+        if (live.empty() || rng() % 3 != 0) {
+            const Side side = (rng() % 2) ? Side::Buy : Side::Sell;
+            const int64_t px = side == Side::Buy ? 100'000 - static_cast<int64_t>(rng() % 40'000)
+                                                 : 100'001 + static_cast<int64_t>(rng() % 40'000);
+            if (book.add_order(next_id, side, px, 1) == AddResult::Ok) {
+                live[next_id] = {side, px};
+                (side == Side::Buy ? bids : asks)[px]++;
+            }
+            ++next_id;
+        } else {
+            auto it = live.begin();
+            std::advance(it, static_cast<long>(rng() % live.size()));
+            auto& m = it->second.first == Side::Buy ? bids : asks;
+            if (--m[it->second.second] == 0) m.erase(it->second.second);
+            ASSERT_EQ(book.cancel_order(it->first), CancelResult::Ok);
+            live.erase(it);
+        }
+        int64_t p; uint64_t q;
+        if (bids.empty()) EXPECT_FALSE(book.best_bid(p, q));
+        else { ASSERT_TRUE(book.best_bid(p, q)); ASSERT_EQ(p, bids.rbegin()->first); }
+        if (asks.empty()) EXPECT_FALSE(book.best_ask(p, q));
+        else { ASSERT_TRUE(book.best_ask(p, q)); ASSERT_EQ(p, asks.begin()->first); }
+    }
+}
+
+TEST(OrderBook, RejectedMessagesAreCountedNotSilentlyDropped) {
+    OrderBook::Config cfg;
+    cfg.center_price_ticks = 1'000;
+    cfg.num_levels_each_side = 10;
+    cfg.max_orders = 10;
+    OrderBook book(cfg);
+    EXPECT_EQ(book.add_order(1, Side::Buy, 5'000'000, 10), AddResult::PriceOutOfRange);
+    EXPECT_EQ(book.cancel_order(42), CancelResult::NotFound);
+    EXPECT_EQ(book.reject_stats().price_out_of_range, 1u);
+    EXPECT_EQ(book.reject_stats().unknown_order_id, 1u);
+}
+
+TEST(OrderBook, AddCancelCostDoesNotGrowWithChurn) {
+    // Before the FixedHashMap fix this went from ~50 ns to ~50,000 ns per
+    // add+cancel after a few million cycles (tombstones filled the table).
+    OrderBook::Config cfg;
+    cfg.center_price_ticks = 1'000'000;
+    cfg.num_levels_each_side = 1'000;
+    cfg.max_orders = 20'000;
+    OrderBook book(cfg);
+    uint64_t id = 1, oldest = 1;
+    for (int i = 0; i < 1000; ++i) ASSERT_EQ(book.add_order(id++, Side::Buy, 999'500 + i % 400, 10), AddResult::Ok);
+    auto run = [&](int n) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) {
+            (void)book.add_order(id, Side::Buy, 999'500 + static_cast<int64_t>(id % 400), 10); ++id;
+            (void)book.cancel_order(oldest++);
+        }
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / n;
+    };
+    const double early = run(100'000);
+    (void)run(1'500'000);
+    const double late = run(100'000);
+    EXPECT_LT(late, early * 5 + 500) << "early=" << early << "ns late=" << late << "ns";
+    EXPECT_LE(book.order_index_non_empty_fraction(), 1.0);
+}
+
+TEST(OrderBook, HugePageBackedPoolWorksAndFallsBackGracefully) {
+    OrderBook::Config cfg;
+    cfg.center_price_ticks = 1000;
+    cfg.num_levels_each_side = 100;
+    cfg.max_orders = 10'000;
+    cfg.use_huge_pages = true; // falls back to 4 KB pages if none are reserved
+    OrderBook book(cfg);
+    for (uint64_t id = 1; id <= 10'000; ++id) {
+        ASSERT_EQ(book.add_order(id, Side::Buy, 950 + static_cast<int64_t>(id % 50), 1), AddResult::Ok);
+    }
+    EXPECT_EQ(book.add_order(10'001, Side::Buy, 990, 1), AddResult::PoolExhausted);
+    for (uint64_t id = 1; id <= 10'000; ++id) ASSERT_EQ(book.cancel_order(id), CancelResult::Ok);
+    EXPECT_EQ(book.pool_in_use(), 0u);
+}

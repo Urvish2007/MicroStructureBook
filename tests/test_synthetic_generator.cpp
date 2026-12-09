@@ -80,3 +80,55 @@ TEST(SyntheticGenerator, GeneratesRequestedMessageCountAndPositivePrices) {
         EXPECT_GT(msg.quantity, 0u);
     }
 }
+
+// ---- Regression test for the price-time-priority fix -------------------
+#include <map>
+#include <deque>
+#include <algorithm>
+#include "orderbook/OrderBook.hpp"
+
+TEST(SyntheticGenerator, TradesHitTheBestPriceAndTheOldestOrderThere) {
+    lb::feed::SyntheticGenerator::Config cfg;
+    lb::feed::SyntheticGenerator gen(cfg);
+    const auto msgs = gen.generate(100'000);
+
+    lb::orderbook::OrderBook::Config bc;
+    bc.center_price_ticks = cfg.initial_mid_price_ticks;
+    bc.num_levels_each_side = 50'000;
+    bc.max_orders = 100'000;
+    lb::orderbook::OrderBook book(bc);
+    std::map<int64_t, std::deque<uint64_t>> fifo[2]; // [0]=buy [1]=sell
+
+    std::map<uint64_t, uint32_t> remaining;
+    std::size_t trades = 0;
+    for (const auto& m : msgs) {
+        const int s = (m.side == lb::feed::Side::Buy) ? 0 : 1;
+        if (m.type == lb::feed::MessageType::Trade) {
+            ++trades;
+            int64_t best = 0; uint64_t q = 0;
+            ASSERT_TRUE(s == 0 ? book.best_bid(best, q) : book.best_ask(best, q));
+            ASSERT_EQ(m.price_ticks, best) << "trade away from the touch";
+            ASSERT_EQ(fifo[s][m.price_ticks].front(), m.order_id) << "not the oldest order at the level";
+        }
+        book.process_message(m);
+        auto drop = [&] {
+            auto& dq = fifo[s][m.price_ticks];
+            dq.erase(std::find(dq.begin(), dq.end(), m.order_id));
+            if (dq.empty()) fifo[s].erase(m.price_ticks);
+            remaining.erase(m.order_id);
+        };
+        if (m.type == lb::feed::MessageType::Add) {
+            fifo[s][m.price_ticks].push_back(m.order_id);
+            remaining[m.order_id] = m.quantity;
+        } else if (m.type == lb::feed::MessageType::Cancel) {
+            drop();
+        } else if (m.type == lb::feed::MessageType::Trade) {
+            if ((remaining[m.order_id] -= m.quantity) == 0) drop();
+        }
+        int64_t bp, ap; uint64_t bq, aq;
+        if (book.best_bid(bp, bq) && book.best_ask(ap, aq)) {
+            ASSERT_LT(bp, ap) << "locked/crossed book";
+        }
+    }
+    EXPECT_GT(trades, 1000u);
+}

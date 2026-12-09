@@ -4,6 +4,8 @@
 #include <vector>
 #include <random>
 #include <unordered_map>
+#include <map>
+#include <deque>
 #include "feed/Message.hpp"
 
 // SyntheticGenerator -- a self-contained, zero-external-dependency
@@ -68,6 +70,7 @@ private:
         int64_t price_ticks;
         uint32_t quantity;
         Side side;
+        std::size_t pos; // index in live_buy_ids_/live_sell_ids_ (for O(1) removal)
     };
 
     EventKind draw_event_kind();
@@ -75,8 +78,8 @@ private:
     // Returns false (leaving `out` untouched) if there is nothing to act on.
     bool make_cancel(OrderMessage& out);
     bool make_market_order(OrderMessage& out);
-    int64_t recompute_best_buy_price() const noexcept;
-    int64_t recompute_best_sell_price() const noexcept;
+    void remove_live(uint64_t id) noexcept;
+    void refresh_best() noexcept;
 
     Config cfg_;
     std::mt19937_64 rng_;
@@ -94,6 +97,13 @@ private:
     std::unordered_map<uint64_t, LiveOrder> live_orders_;
     std::vector<uint64_t> live_buy_ids_;
     std::vector<uint64_t> live_sell_ids_;
+
+    // FIX: per-price FIFO queues, so market orders execute against the
+    // BEST price and the OLDEST order there (price-time priority). The
+    // first version hit a uniformly random resting order anywhere in the
+    // book: 95.9% of trades happened away from the touch.
+    std::map<int64_t, std::deque<uint64_t>> bid_queues_; // best = rbegin
+    std::map<int64_t, std::deque<uint64_t>> ask_queues_; // best = begin
 };
 
 } // namespace lb::feed
